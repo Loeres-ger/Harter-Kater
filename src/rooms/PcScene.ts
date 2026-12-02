@@ -23,7 +23,7 @@ const N = 8;
 const C = 16;
 const GX = SX + 10, GY = SY + 26;
 /** Ziel: so viele Punkte, dann ist Claudius' Gegen-Hacker geschlagen */
-const ZIEL = 800;
+const ZIEL = 400;
 /** alle so viele Züge ohne gesprengte Reihe wirft Claudius Zensurblöcke ins Raster */
 const STOER_ALLE = 6;
 const ZENSUR = 0x6a6a72;
@@ -67,8 +67,12 @@ function varianten(base: Zelle[]) {
 }
 const FORMEN = BASIS.map(varianten);
 
-function neuesTeil(): Teil {
-  const vs = FORMEN[Math.floor(Math.random() * FORMEN.length)];
+/** kleine Formen (1er, 2er, 3er Reihe, 2x2, Ecke), wenn große keinen Platz mehr finden */
+const KLEIN = [0, 1, 2, 5, 8];
+
+/** ein zufälliges Teil, wahlweise nur aus bestimmten Grundformen */
+function neuesTeil(nur?: number[]): Teil {
+  const vs = FORMEN[nur ? nur[Math.floor(Math.random() * nur.length)] : Math.floor(Math.random() * FORMEN.length)];
   const cells = vs[Math.floor(Math.random() * vs.length)];
   return { cells, w: Math.max(...cells.map((c) => c[0])) + 1, h: Math.max(...cells.map((c) => c[1])) + 1, color: FARBEN[Math.floor(Math.random() * FARBEN.length)] };
 }
@@ -233,7 +237,58 @@ export class PcScene extends Phaser.Scene {
     this.header('HACK: GEGEN-HACKER VON TAVIRIEN');
 
     const grid: number[][] = Array.from({ length: N }, () => Array(N).fill(0));
-    let tray: (Teil | null)[] = [neuesTeil(), neuesTeil(), neuesTeil()];
+
+    // ---- Löser: Es gibt nie einen Satz Teile, der sich nicht vollständig legen lässt.
+    // Ein Satz gilt als lösbar, wenn es eine Reihenfolge und Plätze gibt, mit denen alle Teile ins Raster passen
+    // (volle Reihen und Spalten werden dabei wie im Spiel gesprengt).
+    const alsFeld = () => {
+      const f = new Uint8Array(N * N);
+      grid.forEach((r, y) => r.forEach((v, x) => { if (v) f[y * N + x] = 1; }));
+      return f;
+    };
+    const passtF = (f: Uint8Array, t: Teil, gx: number, gy: number) => t.cells.every(([x, y]) => f[(gy + y) * N + gx + x] === 0);
+    const setzeF = (f: Uint8Array, t: Teil, gx: number, gy: number) => {
+      const g = f.slice();
+      for (const [x, y] of t.cells) g[(gy + y) * N + gx + x] = 1;
+      const rows: number[] = [], cols: number[] = [];
+      for (let i = 0; i < N; i++) {
+        let r = true, c = true;
+        for (let k = 0; k < N; k++) { if (!g[i * N + k]) r = false; if (!g[k * N + i]) c = false; }
+        if (r) rows.push(i);
+        if (c) cols.push(i);
+      }
+      for (const y of rows) for (let k = 0; k < N; k++) g[y * N + k] = 0;
+      for (const x of cols) for (let k = 0; k < N; k++) g[k * N + x] = 0;
+      return g;
+    };
+    const loesbar = (f: Uint8Array, teile: Teil[]): boolean => {
+      if (!teile.length) return true;
+      const gesehen = new Set<Zelle[]>();
+      for (let i = 0; i < teile.length; i++) {
+        const t = teile[i];
+        if (gesehen.has(t.cells)) continue; // gleiche Form: Reihenfolge egal
+        gesehen.add(t.cells);
+        const rest = teile.filter((_, k) => k !== i);
+        for (let y = 0; y <= N - t.h; y++)
+          for (let x = 0; x <= N - t.w; x++) {
+            if (!passtF(f, t, x, y)) continue;
+            if (!rest.length || loesbar(setzeF(f, t, x, y), rest)) return true;
+          }
+      }
+      return false;
+    };
+    /** neuer Satz aus drei Teilen, der sich garantiert legen lässt; wird es eng, kommen kleinere Teile */
+    const neuerSatz = (): (Teil | null)[] => {
+      const f = alsFeld();
+      for (let versuch = 0; versuch < 40; versuch++) {
+        const nur = versuch < 15 ? undefined : versuch < 30 ? KLEIN : [0];
+        const satz = [neuesTeil(nur), neuesTeil(nur), neuesTeil(nur)];
+        if (loesbar(f, satz)) return satz;
+      }
+      return [neuesTeil([0]), neuesTeil([0]), neuesTeil([0])];
+    };
+
+    let tray: (Teil | null)[] = neuerSatz();
     let score = 0, streak = 0, ohneSprengung = 0, finished = false;
     let sel = -1; // ausgewähltes Teil
     let cursor: Zelle = [3, 3];
@@ -373,14 +428,23 @@ export class PcScene extends Phaser.Scene {
           ohneSprengung = 0;
           const frei: Zelle[] = [];
           grid.forEach((r, y) => r.forEach((v, x) => !v && frei.push([x, y])));
-          Phaser.Utils.Array.Shuffle(frei).slice(0, 2).forEach(([x, y]) => (grid[y][x] = ZENSUR));
+          // nur dorthin, wo die übrigen Teile danach noch alle passen
+          const uebrig = tray.filter((p): p is Teil => !!p);
+          for (let v = 0; v < 25; v++) {
+            const wahl = Phaser.Utils.Array.Shuffle([...frei]).slice(0, 2);
+            const f = alsFeld();
+            for (const [x, y] of wahl) f[y * N + x] = 1;
+            if (uebrig.length && !loesbar(f, uebrig)) continue;
+            wahl.forEach(([x, y]) => (grid[y][x] = ZENSUR));
+            break;
+          }
           sprengen();
           say(Phaser.Utils.Array.GetRandom(SHOUTS), true);
           audio.sfx('angry');
           this.cameras.main.flash(120, 160, 40, 40);
         }
       }
-      if (tray.every((p) => !p)) tray = [neuesTeil(), neuesTeil(), neuesTeil()];
+      if (tray.every((p) => !p)) tray = neuerSatz();
       draw();
       if (score >= ZIEL) end(true);
       else if (!tray.some((p) => p && irgendwo(p))) end(false);
